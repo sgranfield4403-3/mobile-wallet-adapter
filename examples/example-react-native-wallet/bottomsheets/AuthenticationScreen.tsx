@@ -45,7 +45,7 @@ export default function AuthenticationScreen({
     <View>
       <MWABottomsheetHeader
         title={'Authorize Dapp'}
-        cluster={request.cluster}
+        cluster={request.chain}
         appIdentity={request.appIdentity}
         verificationState={verificationState ?? new VerificationInProgress('')}
       />
