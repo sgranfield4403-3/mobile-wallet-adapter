@@ -4,6 +4,7 @@
 
 package com.solana.mobilewalletadapter.walletlib.transport.websockets;
 
+import android.util.Base64;
 import android.util.Log;
 
 import androidx.annotation.IntRange;
@@ -22,8 +23,8 @@ import org.java_websocket.protocols.Protocol;
 import java.io.IOException;
 import java.net.URI;
 import java.nio.ByteBuffer;
-import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.List;
 
 public class ReflectorWebSocket implements MessageSender {
     private static final String TAG = ReflectorWebSocket.class.getSimpleName();
@@ -60,8 +61,9 @@ public class ReflectorWebSocket implements MessageSender {
 
         try {
             mWebSocketClient = new WebSocketClient(mUri,
-                    new Draft_6455(Collections.emptyList(), Collections.singletonList(
-                            new Protocol(WebSocketsTransportContract.WEBSOCKETS_PROTOCOL))),
+                    new Draft_6455(Collections.emptyList(), List.of(
+                            new Protocol(WebSocketsTransportContract.WEBSOCKETS_PROTOCOL),
+                            new Protocol(WebSocketsTransportContract.WEBSOCKETS_BASE64_PROTOCOL))),
                     null, mConnectTimeoutMs) {
                 @Override
                 public void onOpen(ServerHandshake handshakeData) {
@@ -76,28 +78,38 @@ public class ReflectorWebSocket implements MessageSender {
                         if (mStateCallbacks != null) {
                             mStateCallbacks.onConnected();
                         }
-                        mMessageReceiver.receiverConnected(ReflectorWebSocket.this);
                     }
                 }
 
                 @Override
                 public void onMessage(String message) {
                     synchronized (ReflectorWebSocket.this) {
-                        assert(mState == State.CONNECTED || mState == State.CLOSING);
-                        if (mState != State.CONNECTED) {
+                        assert(mState == State.CONNECTED || mState == State.REFLECTION_ESTABLISHED ||
+                                mState == State.CLOSING);
+                        if (mState == State.CONNECTED && message.isEmpty()) {
+                            doReflectionEstablished();
+                            return;
+                        }
+                        if (mState != State.REFLECTION_ESTABLISHED) {
                             return;
                         }
 
                         Log.v(TAG, "onTextMessage");
-                        mMessageReceiver.receiverMessageReceived(message.getBytes(StandardCharsets.UTF_8));
+                        byte[] binary = Base64.decode(message, Base64.DEFAULT);
+                        mMessageReceiver.receiverMessageReceived(binary);
                     }
                 }
 
                 @Override
                 public void onMessage(ByteBuffer bytes) {
                     synchronized (ReflectorWebSocket.this) {
-                        assert(mState == State.CONNECTED || mState == State.CLOSING);
-                        if (mState != State.CONNECTED) {
+                        assert(mState == State.CONNECTED || mState == State.REFLECTION_ESTABLISHED ||
+                                mState == State.CLOSING);
+                        if (mState == State.CONNECTED && !bytes.hasRemaining()) {
+                            doReflectionEstablished();
+                            return;
+                        }
+                        if (mState != State.REFLECTION_ESTABLISHED) {
                             return;
                         }
 
@@ -111,16 +123,18 @@ public class ReflectorWebSocket implements MessageSender {
                 @Override
                 public void onClose(int code, String reason, boolean remote) {
                     synchronized (ReflectorWebSocket.this) {
-                        assert(mState == State.CONNECTED || mState == State.CLOSING ||
-                                mState == State.CLOSED);
-                        if (mState != State.CONNECTED && mState != State.CLOSING) {
+                        assert(mState == State.CONNECTED || mState == State.REFLECTION_ESTABLISHED ||
+                                mState == State.CLOSING || mState == State.CLOSED);
+                        if (mState == State.CLOSED) {
                             return;
                         }
 
                         Log.v(TAG, "onDisconnected");
+                        if (mState != State.CONNECTED) {
+                            mMessageReceiver.receiverDisconnected();
+                        }
                         mState = State.CLOSED;
                         mWebSocketClient = null;
-                        mMessageReceiver.receiverDisconnected();
                         if (mStateCallbacks != null) {
                             mStateCallbacks.onConnectionClosed();
                         }
@@ -130,8 +144,8 @@ public class ReflectorWebSocket implements MessageSender {
                 @Override
                 public void onError(Exception ex) {
                     synchronized (ReflectorWebSocket.this) {
-                        assert(mState == State.CONNECTING || mState == State.CONNECTED ||
-                                mState == State.CLOSING || mState == State.CLOSED);
+                        assert(mState == State.CONNECTING || mState == State.REFLECTION_ESTABLISHED ||
+                                mState == State.CONNECTED || mState == State.CLOSING || mState == State.CLOSED);
 
                         Log.w(TAG, "WebSockets error", ex);
                         switch (mState) {
@@ -143,6 +157,7 @@ public class ReflectorWebSocket implements MessageSender {
                                 }
                                 break;
                             case CONNECTED:
+                            case REFLECTION_ESTABLISHED:
                                 mState = State.CLOSING;
                                 mWebSocketClient.close();
                                 break;
@@ -186,6 +201,7 @@ public class ReflectorWebSocket implements MessageSender {
                 break;
 
             case CONNECTED:
+            case REFLECTION_ESTABLISHED:
                 Log.v(TAG, "closing");
                 mState = State.CLOSING;
                 mWebSocketClient.close();
@@ -201,10 +217,23 @@ public class ReflectorWebSocket implements MessageSender {
     @Override
     public synchronized void send(@NonNull byte[] message) throws IOException {
         Log.v(TAG, "send");
-        if (mState != State.CONNECTED) {
-            throw new IOException("Send failed; not connected");
+        if (mState != State.REFLECTION_ESTABLISHED) {
+            throw new IOException("Send failed; reflection not established");
         }
-        mWebSocketClient.send(message);
+        if (mWebSocketClient.getProtocol().acceptProvidedProtocol(WebSocketsTransportContract.WEBSOCKETS_BASE64_PROTOCOL)) {
+            mWebSocketClient.send(Base64.encodeToString(message, Base64.DEFAULT));
+        } else {
+            mWebSocketClient.send(message);
+        }
+    }
+
+    private void doReflectionEstablished() {
+        Log.v(TAG, "onReflectionEstablished");
+        mState = State.REFLECTION_ESTABLISHED;
+        if (mStateCallbacks != null) {
+            mStateCallbacks.onReflectionEstablished();
+        }
+        mMessageReceiver.receiverConnected(ReflectorWebSocket.this);
     }
 
     public interface StateCallbacks {
@@ -214,6 +243,9 @@ public class ReflectorWebSocket implements MessageSender {
         /** Invoked when this WebSocket fails attempting to connect to the server */
         void onConnectionFailed();
 
+        /** Invoked when this WebSocket fails attempting to connect to the server */
+        void onReflectionEstablished();
+
         /**
          * Invoked when this WebSocket connection to the server is terminated.
          * <p>NOTE: this will only be invoked after a previous call to {@link #onConnected()}</p>
@@ -222,6 +254,6 @@ public class ReflectorWebSocket implements MessageSender {
     }
 
     private enum State {
-        NOT_CONNECTED, CONNECTING, CONNECTED, CLOSING, CLOSED
+        NOT_CONNECTED, CONNECTING, CONNECTED, REFLECTION_ESTABLISHED, CLOSING, CLOSED
     }
 }
